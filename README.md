@@ -1,104 +1,97 @@
 # ArchLiquid Lockers
 
-Non-custodial time locks for ERC-20 liquidity tokens and Uniswap V3 position
-NFTs.
+Time-locked custody contracts for Uniswap V2 LP tokens and Uniswap V3/V4
+position NFTs.
 
-> **Status:** Testnet preview. These contracts have not been audited by an
-> external security firm. Review the source and run the test suite before
-> interacting with a deployment.
+> **Status:** Testnet preview. ArchLiquid has not commissioned an external
+> security audit for these contracts. No Robinhood Chain deployment is implied
+> by this source release.
 
-## What is included
+## Contracts
 
-| Contract | Asset type | Operations while locked |
-|---|---|---|
-| [`ArchLiquidityLocker`](src/ArchLiquidityLocker.sol) | Any ERC-20, including fungible LP tokens | Extend the unlock time or transfer lock ownership. |
-| [`ArchV3PositionLocker`](src/ArchV3PositionLocker.sol) | Uniswap V3 position-manager NFT | Collect accrued fees, extend the unlock time, or transfer lock ownership. |
+| Contract | Position type | Canonical-deployment control | Operations while locked |
+|---|---|---|---|
+| [`ArchLiquidityLocker`](src/ArchLiquidityLocker.sol) | Uniswap V2 ERC-20 LP token | Immutable V2 factory; the pair must resolve back through `factory.getPair(token0, token1)` | Extend the unlock time or transfer lock ownership |
+| [`ArchV3PositionLocker`](src/ArchV3PositionLocker.sol) | Uniswap V3 position NFT | The manager is supplied per lock; integrations must restrict it to reviewed deployments | Collect accrued fees, extend the unlock time, or transfer lock ownership |
+| [`ArchV4PositionLocker`](src/ArchV4PositionLocker.sol) | Uniswap V4 position NFT | Immutable PositionManager and its immutable PoolManager; hooked pools require explicit approval | Collect accrued fees without reducing liquidity, extend the unlock time, or transfer lock ownership |
 
-Both contracts enforce a minimum initial duration of 30 days. A lock can be
-extended but never shortened, and there is no administrator function that can
-withdraw locked assets.
+Every locker enforces a 30-day minimum initial duration. A lock may be extended
+but never shortened. The contract owner cannot withdraw a user's position or
+change the immutable creation fee and treasury.
 
-## Lifecycle
+## Security model
+
+The lock owner, protocol administrator, and upstream Uniswap deployment have
+different powers:
 
 ```text
-approve asset ──> create lock ──> inspect getLock(id)
-                                      │
-                     ┌────────────────┼────────────────┐
-                     v                v                v
-               extend time     transfer owner   collect V3 fees
-                     └────────────────┬────────────────┘
-                                      v
-                            withdraw after unlock
+position owner ── approves and creates lock ──> locker custody
+       │                                         │
+       │                                         ├── withdraw only after unlock
+       ├── extend unlock time                    ├── V3/V4 fee collection
+       └── transfer lock ownership               └── no administrator withdrawal
+
+administrator ── fee exemptions / V4 hook approvals only
 ```
 
-Each locker charges an immutable flat `FEE` forwarded to its immutable
-`TREASURY`. Selected protocol factories can waive this creation fee for their
-child contracts; fee exemption never grants access to a lock.
+The guarantees are deliberately narrow:
 
-## Install and build
+- the current lock owner is the only address that can withdraw, extend, or
+  transfer a lock;
+- withdrawal fails until the recorded unlock time and succeeds only once;
+- administrator privileges do not include a rescue path for locked assets;
+- non-exempt callers must send exactly `FEE`, while exempt callers must send
+  zero; and
+- fees are forwarded immediately to the immutable `TREASURY`.
 
-```bash
-git clone --recurse-submodules https://github.com/ArchLiquid/archliquid-lockers.git
-cd archliquid-lockers
-forge build
-forge test
-forge build --sizes
-```
+## Uniswap V2: canonical pair validation
 
-The project compiles with Solidity 0.8.30, Paris EVM, optimizer enabled with
-200 runs, and IR compilation. Exact settings and remappings are recorded in
-[`foundry.toml`](foundry.toml).
-
-## Lock an ERC-20
-
-The caller approves the locker, pays its exact fee, and chooses the address
-that owns the lock. The returned identifier is the canonical handle for future
-operations.
+V2 LP positions are ERC-20 tokens, so accepting an arbitrary token would let a
+look-alike asset be presented as an official pool. The V2 locker pins one
+factory in its constructor and verifies all three identity links before it
+accepts a deposit:
 
 ```solidity
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ArchLiquidityLocker} from "@archliquid/lockers/ArchLiquidityLocker.sol";
+pair.factory() == address(FACTORY)
+FACTORY.getPair(pair.token0(), pair.token1()) == address(pair)
+pair.token0() != pair.token1()
+```
 
-uint64 unlockTime = uint64(block.timestamp + 180 days);
+Deploy the locker with a reviewed factory:
 
-IERC20(lpToken).approve(address(locker), amount);
-uint256 lockId = locker.lock{value: locker.FEE()}(
-    IERC20(lpToken),
+```solidity
+ArchLiquidityLocker v2Locker = new ArchLiquidityLocker(
+    0.02 ether,
+    payable(treasury),
+    IUniswapV2Factory(canonicalFactory),
+    owner
+);
+```
+
+Then approve and lock the LP balance:
+
+```solidity
+IERC20(pair).approve(address(v2Locker), amount);
+
+uint256 lockId = v2Locker.lock{value: v2Locker.FEE()}(
+    IERC20(pair),
     amount,
-    unlockTime,
+    uint64(block.timestamp + 180 days),
     lockOwner
 );
-
-ArchLiquidityLocker.Lock memory position = locker.getLock(lockId);
 ```
 
-The contract records the balance actually received. This prevents a
-fee-on-transfer token from creating a lock record larger than the deposited
-balance.
+The amount recorded by the lock is the balance actually received, not a
+caller-provided accounting value.
 
-After maturity, the current lock owner withdraws once:
+## Uniswap V3 positions
 
-```solidity
-locker.withdraw(lockId);
-```
-
-Before withdrawal, that owner may extend or transfer the lock:
+The V3 locker holds the position NFT while leaving fee collection available to
+the lock owner:
 
 ```solidity
-locker.relock(lockId, uint64(block.timestamp + 365 days));
-locker.transferLockOwnership(lockId, newOwner);
-```
-
-## Lock a Uniswap V3 position
-
-```solidity
-import {INonfungiblePositionManager} from
-    "@archliquid/core/interfaces/IUniswapV3.sol";
-import {ArchV3PositionLocker} from
-    "@archliquid/lockers/ArchV3PositionLocker.sol";
-
 INonfungiblePositionManager manager =
-    INonfungiblePositionManager(positionManager);
+    INonfungiblePositionManager(reviewedPositionManager);
 
 manager.approve(address(v3Locker), tokenId);
 uint256 lockId = v3Locker.lock{value: v3Locker.FEE()}(
@@ -107,40 +100,120 @@ uint256 lockId = v3Locker.lock{value: v3Locker.FEE()}(
     uint64(block.timestamp + 180 days),
     lockOwner
 );
-```
 
-The V3 principal remains in the NFT while the lock owner collects trading
-fees directly to a selected recipient:
-
-```solidity
 v3Locker.collectFees(lockId, feeRecipient);
 ```
 
-`collectFees` requests the maximum owed token0 and token1 fees from the
-position manager. It does not decrease liquidity or release the NFT.
+`collectFees` calls the V3 manager's `collect` function with maximum
+`amount0Max` and `amount1Max`. It does not call
+`decreaseLiquidity`. Because the manager is supplied by the caller, a public
+application must allow only reviewed PositionManager deployments.
+
+## Uniswap V4 positions
+
+V4 fee collection is not the V3 `collect` flow. The dedicated locker builds a
+fixed two-action request:
+
+1. `DECREASE_LIQUIDITY` with a liquidity delta of zero; and
+2. `TAKE_PAIR` to send the accrued currencies to the selected recipient.
+
+The locker compares `getPositionLiquidity(tokenId)` before and after the
+request and reverts the transaction if principal changed.
+
+```solidity
+IUniswapV4PositionManager manager =
+    IUniswapV4PositionManager(reviewedPositionManager);
+
+ArchV4PositionLocker v4Locker = new ArchV4PositionLocker(
+    0.02 ether,
+    payable(treasury),
+    manager,
+    owner
+);
+
+manager.approve(address(v4Locker), tokenId);
+uint256 lockId = v4Locker.lock{value: v4Locker.FEE()}(
+    tokenId,
+    uint64(block.timestamp + 180 days),
+    lockOwner
+);
+
+v4Locker.collectFees(lockId, feeRecipient, hookData);
+```
+
+Hookless pools are accepted by default. A position whose `PoolKey.hooks` is
+nonzero is rejected unless the contract owner has explicitly enabled that
+hook. Transferring a V4 position clears any existing PositionManager
+subscriber; the lock records the removed subscriber address for visibility but
+does not restore it automatically.
+
+The V4 module is experimental. Before deployment, confirm the exact
+PositionManager bytecode and PoolManager association for the target network,
+review every approved hook, and run the fork suite against the intended chain.
+
+## Lock lifecycle
+
+```solidity
+// Read the authoritative lock record.
+ArchLiquidityLocker.Lock memory position = v2Locker.getLock(lockId);
+
+// Time can move only forward.
+v2Locker.relock(lockId, uint64(block.timestamp + 365 days));
+
+// User authority can be reassigned before maturity.
+v2Locker.transferLockOwnership(lockId, newOwner);
+
+// Only the current owner can withdraw after the recorded time.
+v2Locker.withdraw(lockId);
+```
 
 ## Administrative surface
 
-The OpenZeppelin `Ownable2Step` owner can:
+The OpenZeppelin `Ownable2Step` owner may:
 
-- mark an address as a trusted factory with `setFactory`; and
-- set or clear a creation-fee exemption with `setFeeExempt`.
+- mark an address as a trusted factory with `setFactory`;
+- set or clear creation-fee exemptions; and
+- approve or revoke a nonzero V4 hook on the V4 locker.
 
-A trusted factory can set fee exemption for a child it deploys. Neither role
-can change `FEE`, change `TREASURY`, shorten a lock, replace its owner, collect
-its fees, or withdraw its asset.
+A trusted factory may set fee exemptions for its child contracts. These roles
+cannot replace the treasury, raise the fee, shorten a lock, replace its user
+owner, collect its fees, or withdraw its position.
 
-## Important rules
+## Build and test
 
-- Non-exempt callers must send exactly `FEE`; exempt callers must send zero.
-- `unlockTime` must be at least `block.timestamp + 30 days` when a lock is
-  created.
-- Only the current lock owner can withdraw, extend, transfer ownership, or—in
-  the V3 locker—collect fees.
-- Relocking requires a strictly later timestamp.
-- A withdrawn lock cannot be reused.
-- The V3 locker uses the supplied position manager for ownership and transfer
-  checks; applications should use a reviewed manager deployment.
+```bash
+git clone --recurse-submodules https://github.com/ArchLiquid/archliquid-lockers.git
+cd archliquid-lockers
+
+forge fmt --check
+forge test -vv
+forge build --sizes
+```
+
+The project uses Solidity 0.8.30, Paris EVM, optimizer runs set to 200, and IR
+compilation. Exact settings and remappings are in
+[`foundry.toml`](foundry.toml).
+
+The local tests cover:
+
+- V2 factory and pair identity checks, including fake-token and foreign-factory
+  rejection;
+- fee forwarding and exemption behavior;
+- minimum duration, early-withdrawal rejection, one-time withdrawal,
+  extend-only relocking, and ownership transfer;
+- unsolicited V4 NFT transfer rejection;
+- hookless, rejected-hook, and explicitly approved-hook paths;
+- subscriber removal visibility; and
+- fixed V4 fee actions with post-call liquidity and custody invariants.
+
+## Upstream references
+
+- [Uniswap V2 deployment addresses](https://docs.uniswap.org/contracts/v2/reference/smart-contracts/v2-deployments)
+- [Uniswap V3 NonfungiblePositionManager](https://docs.uniswap.org/contracts/v3/reference/periphery/NonfungiblePositionManager)
+- [Uniswap V4 PositionManager guide](https://docs.uniswap.org/contracts/v4/guides/position-manager)
+- [Uniswap V4 hooks](https://docs.uniswap.org/contracts/v4/concepts/hooks)
+- [Uniswap V4 deployment addresses](https://docs.uniswap.org/contracts/v4/deployments)
+- [Robinhood Chain documentation](https://docs.robinhood.com/crypto/robinhood-chain)
 
 ## Dependency pins
 
@@ -149,20 +222,6 @@ its fees, or withdraw its asset.
 | ArchLiquid Core | `b1f0bec05bdee32cdcb3dfa74310f2f5476760be` |
 | Foundry standard library | `c179529c064588ede54a0661ec3cc98219460d07` |
 | OpenZeppelin Contracts | `5fd1781b1454fd1ef8e722282f86f9293cacf256` |
-
-## Tests
-
-The local suite covers ERC-20 fee handling, minimum duration,
-fee-on-transfer accounting, withdrawal permissions, early-withdrawal
-rejection, extend-only relocking, ownership transfer, and the absence of an
-owner withdrawal path. V3 position locking is also exercised by the pinned
-Token and Launchpad suites that compose this module.
-
-```bash
-forge fmt --check
-forge test -vv
-forge build --sizes
-```
 
 ## Related repositories
 
@@ -174,7 +233,7 @@ forge build --sizes
 ## Security
 
 Read [SECURITY.md](SECURITY.md) before reporting a vulnerability. Use GitHub's
-private vulnerability reporting flow; do not publish exploit details in an
+private vulnerability reporting flow and do not publish exploit details in an
 issue.
 
 ## License

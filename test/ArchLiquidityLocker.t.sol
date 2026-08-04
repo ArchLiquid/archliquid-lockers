@@ -5,22 +5,27 @@ import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ArchLiquidityLocker} from "../src/ArchLiquidityLocker.sol";
 import {ArchTreasury} from "@archliquid/core/ArchTreasury.sol";
-import {MockERC20, MockFeeToken} from "./mocks/Mocks.sol";
+import {IUniswapV2Factory} from "../src/interfaces/IUniswapV2.sol";
+import {MockDex, MockERC20, MockV2Pair} from "./mocks/Mocks.sol";
 
 contract ArchLiquidityLockerTest is Test {
     uint256 constant FEE = 0.02 ether;
 
     ArchTreasury treasury;
     ArchLiquidityLocker locker;
-    MockERC20 lp;
+    MockERC20 token;
+    MockDex dex;
+    MockV2Pair lp;
 
     address alice = makeAddr("alice");
     address bob = makeAddr("bob");
 
     function setUp() public {
         treasury = new ArchTreasury(address(this));
-        locker = new ArchLiquidityLocker(FEE, payable(address(treasury)), address(this));
-        lp = new MockERC20("LP", "LP");
+        token = new MockERC20("Token", "TKN");
+        dex = new MockDex(token);
+        lp = MockV2Pair(dex.createPair(address(token), dex.WETH()));
+        locker = new ArchLiquidityLocker(FEE, payable(address(treasury)), dex, address(this));
         lp.mint(alice, 1000e18);
         vm.deal(alice, 10 ether);
         vm.prank(alice);
@@ -106,14 +111,37 @@ contract ArchLiquidityLockerTest is Test {
         assertEq(lp.balanceOf(bob), 100e18);
     }
 
-    function test_feeOnTransferToken_recordsReceived() public {
-        MockFeeToken fee = new MockFeeToken();
-        fee.mint(alice, 100e18);
+    function test_lock_rejectsPlainErc20PresentedAsLp() public {
+        MockERC20 fake = new MockERC20("Fake LP", "FAKE-LP");
+        fake.mint(alice, 100e18);
         vm.startPrank(alice);
-        fee.approve(address(locker), type(uint256).max);
-        uint256 id = locker.lock{value: FEE}(IERC20(address(fee)), 100e18, uint64(block.timestamp) + 30 days, alice);
+        fake.approve(address(locker), type(uint256).max);
+        vm.expectRevert("locker: non-canonical pair");
+        locker.lock{value: FEE}(IERC20(address(fake)), 100e18, uint64(block.timestamp) + 30 days, alice);
         vm.stopPrank();
-        assertEq(locker.getLock(id).amount, 99e18);
+    }
+
+    function test_lock_rejectsPairFromDifferentFactory() public {
+        MockDex foreignDex = new MockDex(token);
+        MockV2Pair foreignPair = MockV2Pair(foreignDex.createPair(address(token), foreignDex.WETH()));
+        foreignPair.mint(alice, 100e18);
+
+        vm.startPrank(alice);
+        foreignPair.approve(address(locker), type(uint256).max);
+        vm.expectRevert("locker: non-canonical pair");
+        locker.lock{value: FEE}(IERC20(address(foreignPair)), 100e18, uint64(block.timestamp) + 30 days, alice);
+        vm.stopPrank();
+    }
+
+    function test_factoryAndPairArePinned() public view {
+        assertEq(address(locker.FACTORY()), address(dex));
+        assertTrue(locker.isCanonicalPair(address(lp)));
+        assertFalse(locker.isCanonicalPair(address(token)));
+    }
+
+    function test_constructorRejectsFactoryWithoutCode() public {
+        vm.expectRevert("locker: invalid factory");
+        new ArchLiquidityLocker(FEE, payable(address(treasury)), IUniswapV2Factory(address(0xBEEF)), address(this));
     }
 
     function test_feeExempt_paysNoFee() public {
