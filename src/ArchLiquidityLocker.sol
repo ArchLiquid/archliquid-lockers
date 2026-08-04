@@ -5,9 +5,10 @@ import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IUniswapV2Factory, IUniswapV2Pair} from "./interfaces/IUniswapV2.sol";
 
 /// @title ArchLiquidityLocker
-/// @notice Time-locked vaults for LP tokens (or any ERC20). The core
+/// @notice Time-locked vaults for canonical Uniswap V2 LP tokens. The core
 ///         guarantee: once locked, nothing unlocks a position before its
 ///         unlock time. There is no admin path to locked funds; the owner
 ///         role only manages the fee exemption list (for the token factory)
@@ -26,6 +27,7 @@ contract ArchLiquidityLocker is Ownable2Step, ReentrancyGuard {
     /// @notice Flat creation fee, immutable so it can never be raised.
     uint256 public immutable FEE;
     address payable public immutable TREASURY;
+    IUniswapV2Factory public immutable FACTORY;
     uint64 public constant MIN_DURATION = 30 days;
 
     Lock[] private _locks;
@@ -45,10 +47,14 @@ contract ArchLiquidityLocker is Ownable2Step, ReentrancyGuard {
     event FeeExemptSet(address indexed account, bool exempt);
     event FactorySet(address indexed factory, bool enabled);
 
-    constructor(uint256 fee, address payable treasury, address initialOwner) Ownable(initialOwner) {
+    constructor(uint256 fee, address payable treasury, IUniswapV2Factory factory, address initialOwner)
+        Ownable(initialOwner)
+    {
         require(treasury != address(0), "locker: zero treasury");
+        require(address(factory) != address(0) && address(factory).code.length > 0, "locker: invalid factory");
         FEE = fee;
         TREASURY = treasury;
+        FACTORY = factory;
     }
 
     function lockCount() external view returns (uint256) {
@@ -73,9 +79,8 @@ contract ArchLiquidityLocker is Ownable2Step, ReentrancyGuard {
         emit FeeExemptSet(account, exempt);
     }
 
-    /// @notice Lock `amount` of `token` until `unlockTime`. Records the
-    ///         balance actually received so fee-on-transfer tokens cannot
-    ///         inflate their locked amount.
+    /// @notice Lock `amount` of a canonical pair until `unlockTime`. Records
+    ///         the balance actually received rather than trusting `amount`.
     /// @param lockOwner The address that may withdraw after unlock (the
     ///        factory passes the project creator here).
     function lock(IERC20 token, uint256 amount, uint64 unlockTime, address lockOwner)
@@ -87,6 +92,7 @@ contract ArchLiquidityLocker is Ownable2Step, ReentrancyGuard {
         require(amount > 0, "locker: zero amount");
         require(lockOwner != address(0), "locker: zero owner");
         require(unlockTime >= block.timestamp + MIN_DURATION, "locker: below min duration");
+        require(isCanonicalPair(address(token)), "locker: non-canonical pair");
         _collectFee();
 
         uint256 before = token.balanceOf(address(this));
@@ -134,6 +140,44 @@ contract ArchLiquidityLocker is Ownable2Step, ReentrancyGuard {
 
         l.owner = newOwner;
         emit LockOwnershipTransferred(id, msg.sender, newOwner);
+    }
+
+    /// @notice Returns true only when `candidate` identifies itself as a pair
+    ///         from FACTORY and FACTORY resolves the pair's two tokens back to
+    ///         the exact candidate address. A token that merely mimics the pair
+    ///         ABI cannot satisfy the factory lookup.
+    function isCanonicalPair(address candidate) public view returns (bool) {
+        if (candidate.code.length == 0) return false;
+
+        IUniswapV2Pair pair = IUniswapV2Pair(candidate);
+        address pairFactory;
+        address token0;
+        address token1;
+
+        try pair.factory() returns (address value) {
+            pairFactory = value;
+        } catch {
+            return false;
+        }
+        if (pairFactory != address(FACTORY)) return false;
+
+        try pair.token0() returns (address value) {
+            token0 = value;
+        } catch {
+            return false;
+        }
+        try pair.token1() returns (address value) {
+            token1 = value;
+        } catch {
+            return false;
+        }
+        if (token0 == address(0) || token1 == address(0) || token0 == token1) return false;
+
+        try FACTORY.getPair(token0, token1) returns (address canonical) {
+            return canonical == candidate;
+        } catch {
+            return false;
+        }
     }
 
     function _collectFee() private {
