@@ -3,9 +3,22 @@
 Time-locked custody contracts for Uniswap V2 LP tokens and Uniswap V3/V4
 position NFTs.
 
-> **Status:** Testnet preview. ArchLiquid has not commissioned an external
-> security audit for these contracts. No Robinhood Chain deployment is implied
-> by this source release.
+> **Status:** Robinhood Chain testnet release. These contracts have not received
+> an external security audit and must not be treated as production-mainnet
+> infrastructure.
+
+## Robinhood Chain testnet
+
+| Position family | Locker | Canonical dependency |
+|---|---|---|
+| Uniswap V2 | [`0xb92D…8Def`](https://explorer.testnet.chain.robinhood.com/address/0xb92D2c218bBb51C0F21fc12a6141596EafD98Def) | Factory [`0x3d51…1446`](https://explorer.testnet.chain.robinhood.com/address/0x3d51588C41586Bc391A989156fBE6a7ceEd51446) |
+| Uniswap V3 | [`0x39EE…e184`](https://explorer.testnet.chain.robinhood.com/address/0x39EE9827730ECd96d62B081f86A18578455ae184) | PositionManager [`0xcA3a…5979`](https://explorer.testnet.chain.robinhood.com/address/0xcA3aD15c6A3c978FD7471bd35cf592c21c995979) |
+| Uniswap V4 | [`0x8A1b…2b98`](https://explorer.testnet.chain.robinhood.com/address/0x8A1bC51e25b8799a5da57ff55f0262A405Ed2b98) | PositionManager [`0x58da…fA7`](https://explorer.testnet.chain.robinhood.com/address/0x58daec3116aae6D93017bAAea7749052E8a04fA7) |
+
+The V2 and V4 addresses are bound to signed module release
+`robinhood-testnet-amm-2026-08-04-r1`. Applications should still verify the
+connected chain, deployed bytecode, and immutable manager or factory before
+enabling a transaction.
 
 ## Contracts
 
@@ -147,9 +160,9 @@ hook. Transferring a V4 position clears any existing PositionManager
 subscriber; the lock records the removed subscriber address for visibility but
 does not restore it automatically.
 
-The V4 module is experimental. Before deployment, confirm the exact
-PositionManager bytecode and PoolManager association for the target network,
-review every approved hook, and run the fork suite against the intended chain.
+Before integrating another deployment, confirm the exact PositionManager
+bytecode and PoolManager association for the target network, review every
+approved hook, and run the fork suite against the intended chain.
 
 ## Lock lifecycle
 
